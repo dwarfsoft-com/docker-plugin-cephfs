@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"strconv"
 
 	"github.com/boltdb/bolt"
 	plugin "github.com/docker/go-plugins-helpers/volume"
@@ -26,6 +27,7 @@ type Volume struct {
 	ClusterName string
 	ConfigPath  string
 	Keyring     string
+	CreateMount bool
 
 	Connections int
 }
@@ -81,6 +83,7 @@ func (d Driver) Create(req *plugin.CreateRequest) error {
 		ClusterName: d.ClusterName,
 		ConfigPath:  d.ConfigPath,
 		Keyring:     fmt.Sprintf("%s/%s.client.%s.keyring", strings.TrimRight(d.ConfigPath, "/"), d.ClusterName, d.ClientName),
+		CreateMount: false,
 		Connections: 0,
 		RemotePath:  req.Name,
 	}
@@ -103,6 +106,13 @@ func (d Driver) Create(req *plugin.CreateRequest) error {
 			v.MountOpts = val
 		case "remote_path":
 			v.RemotePath = val
+		case "create_mount":
+			cmnt, err := strconv.ParseBool(val)
+			if err != nil {
+				fmt.Println("Invalid boolean string:", err)
+				return nil
+			}
+			v.CreateMount = cmnt
 		case "servers":
 			v.Servers = strings.Split(val, ",")
 		}
@@ -370,26 +380,27 @@ func (d Driver) mountVolume(v *Volume, mnt string) error {
 	if v.MountOpts != "" {
 		opts = opts + "," + v.MountOpts
 	}
-
-	connStr := CephConnStr(v.Servers, "/")
-	if err = d.mnt.Mount(connStr, mountPoint, "ceph", opts); err != nil {
-		return fmt.Errorf("error mounting source %s to target %s: %s", connStr, mountPoint, err)
+    
+    if v.CreateMount {
+		connStr := CephConnStr(v.Servers, "/")
+		if err = d.mnt.Mount(connStr, mountPoint, "ceph", opts); err != nil {
+			return fmt.Errorf("error mounting source %s to target %s: %s", connStr, mountPoint, err)
+		}
 	}
-
 	if v.RemotePath != "" && v.RemotePath != "/" {
 		desiredMount := path.Join(mountPoint, v.RemotePath)
-
+    
 		if !d.dir.IsDir(desiredMount) {
 			if err := d.dir.MakeDir(desiredMount, 0755); err != nil {
 				return fmt.Errorf("unable to make remote mount: %s", err)
 			}
 		}
-
-		if err = d.mnt.Unmount(mountPoint); err != nil {
-			return fmt.Errorf("failed unmounting volume: %s", err)
+		if v.CreateMount {
+			if err = d.mnt.Unmount(mountPoint); err != nil {
+				return fmt.Errorf("failed unmounting volume: %s", err)
+			}
 		}
-
-		connStr = CephConnStr(v.Servers, v.RemotePath)
+		connStr := CephConnStr(v.Servers, v.RemotePath)
 		mountPoint = path.Join(d.MountPath, mnt)
 		if err := d.dir.MakeDir(mountPoint, 0755); err != nil {
 			return fmt.Errorf("error creating mountpoint %s: %s", mountPoint, err)
