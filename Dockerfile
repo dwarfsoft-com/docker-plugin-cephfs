@@ -1,11 +1,13 @@
-FROM golang:1.13-alpine AS build
+FROM golang:1.27-alpine AS build
 
 RUN apk add --no-cache --virtual .deps build-base ceph-dev
+RUN apk add --no-cache gcc musl-dev
 
 WORKDIR /go/src/app
 COPY . .
 
-RUN go install --ldflags '-extldflags "-static"' ./cmd/docker-plugin-cephfs
+RUN go install -a --ldflags '-extldflags "-static"' ./cmd/docker-plugin-cephfs
+
 CMD ["/go/bin/docker-plugin-cephfs"]
 
 FROM alpine
