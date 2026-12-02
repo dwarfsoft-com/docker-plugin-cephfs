@@ -1,9 +1,9 @@
 # Docker Volume Plugin for CephFS
-Inspired by other similar plugins, I wanted a docker volume plugin that didn't require
+Brindster was inspired by other similar plugins, and built a docker volume plugin that didn't require
 the secrets to be passed to the driver, but instead one that could read from keyring
 files instead.
 
-Forked from [Brindster/docker-plugin-cephfs](https://github.com/Brindster/docker-plugin-cephfs) /[hub.docker.com](https://hub.docker.com/r/brindster/docker-plugin-cephfs) specifically to address better security of cephfs clients by removing the need to provide a cephfs client at minimum read access to / of the cephfs filesystem. 
+Forked from [Brindster/docker-plugin-cephfs](https://github.com/Brindster/docker-plugin-cephfs){:target=_blank}/[hub.docker.com](https://hub.docker.com/r/brindster/docker-plugin-cephfs){:target=_blank} specifically to address better security of cephfs clients by removing the need to provide a cephfs client at minimum read access to / of the cephfs filesystem. Now available as [Github source](https://github.com/dwarfsoft-com/docker-plugin-cephfs){:target=_blank}/[Docker Hub Plugin](https://hub.docker.com/r/dwarfsoft/docker-plugin-cephfs){:target=_blank}/[GHCR.io Plugin](https://ghcr.io/dwarfsoft-com/docker-plugin-cephfs){:target=_blank}
 
 ## Requirements
 Since this plugin reads from your keyring files, it requires the folder `/etc/ceph` to
