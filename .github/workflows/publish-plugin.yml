@@ -23,19 +23,6 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
 
-      - name: Log in to GitHub Container Registry
-        uses: docker/login-action@v4
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Log in to Docker Hub
-        uses: docker/login-action@v4
-        with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
-
       - name: Extract plugin version tag
         id: meta
         run: |
@@ -61,11 +48,35 @@ jobs:
           # 3. Copy your plugin config.json into the plugin build directory
           cp config.json plugin/config.json
 
-          # 4. Create the plugin for both registries
-          docker plugin create ghcr.io/${{ steps.meta.outputs.OWNER_LC }}/${{ env.PLUGIN_NAME }}:${{ steps.meta.outputs.TAG }} ./plugin
-          docker plugin create ${{ secrets.DOCKERHUB_USERNAME }}/${{ env.PLUGIN_NAME }}:${{ steps.meta.outputs.TAG }} ./plugin
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Push plugin to GHCR and Docker Hub
+      - name: Create and push GHCR package
         run: |
-          docker plugin push ghcr.io/${{ steps.meta.outputs.OWNER_LC }}/${{ env.PLUGIN_NAME }}:${{ steps.meta.outputs.TAG }}
-          docker plugin push ${{ secrets.DOCKERHUB_USERNAME }}/${{ env.PLUGIN_NAME }}:${{ steps.meta.outputs.TAG }}
+          # 4. Create the plugin for both registries
+          FULL_TAG=ghcr.io/${{ steps.meta.outputs.OWNER_LC }}/${{ env.PLUGIN_NAME }}:${{ steps.meta.outputs.TAG }}
+          docker plugin create $FULL_TAG ./plugin
+          docker plugin push $FULL_TAG
+
+      - name: Clean Plugin for Creation and Push
+        run: |
+          # Clean Plugin so I can run another docker plugin create
+          docker plugin disable "$FULL_TAG" || true
+          docker plugin rm -f "$FULL_TAG" || true
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Create and push Docker Hub package
+        run: |
+          # 4. Create the plugin for both registries
+          FULL_TAG=${{ secrets.DOCKERHUB_USERNAME }}/${{ env.PLUGIN_NAME }}:${{ steps.meta.outputs.TAG }}
+          docker plugin create $FULL_TAG ./plugin
+          docker plugin push $FULL_TAG
