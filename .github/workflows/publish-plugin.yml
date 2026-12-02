@@ -1,0 +1,71 @@
+name: Build and Push Docker Plugin
+
+on:
+  push:
+    branches: [master]
+    tags:
+      - '[0-9]+.[0-9]+.[0-9]+' # Triggers when you push a version tag of \d+.\d+.\d+
+
+env:
+  PLUGIN_NAME: docker-plugin-cephfs
+
+jobs:
+  build-and-push:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write # Required to push to ghcr.io
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Extract plugin version tag
+        id: meta
+        run: |
+          if [[ "${{ github.ref }}" == refs/tags/* ]]; then
+            echo "TAG=${GITHUB_REF#refs/tags/}" >> $GITHUB_OUTPUT
+          else
+            echo "TAG=latest" >> $GITHUB_OUTPUT
+          fi
+          # GHCR requires lowercase owner/repo names
+          echo "OWNER_LC=$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')" >> $GITHUB_OUTPUT
+
+      - name: Build plugin rootfs and package
+        run: |
+          # 1. Build the base image containing your plugin binary/files
+          docker build -t plugin-rootfs .
+
+          # 2. Export the container filesystem into ./plugin/rootfs
+          mkdir -p plugin/rootfs
+          docker create --name temp-container plugin-rootfs
+          docker export temp-container | tar -x -C plugin/rootfs
+          docker rm -f temp-container
+
+          # 3. Copy your plugin config.json into the plugin build directory
+          cp config.json plugin/config.json
+
+          # 4. Create the plugin for both registries
+          docker plugin create ghcr.io/${{ steps.meta.outputs.OWNER_LC }}/${{ env.PLUGIN_NAME }}:${{ steps.meta.outputs.TAG }} ./plugin
+          docker plugin create ${{ secrets.DOCKERHUB_USERNAME }}/${{ env.PLUGIN_NAME }}:${{ steps.meta.outputs.TAG }} ./plugin
+
+      - name: Push plugin to GHCR and Docker Hub
+        run: |
+          docker plugin push ghcr.io/${{ steps.meta.outputs.OWNER_LC }}/${{ env.PLUGIN_NAME }}:${{ steps.meta.outputs.TAG }}
+          docker plugin push ${{ secrets.DOCKERHUB_USERNAME }}/${{ env.PLUGIN_NAME }}:${{ steps.meta.outputs.TAG }}
