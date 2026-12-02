@@ -3,7 +3,7 @@ Inspired by other similar plugins, I wanted a docker volume plugin that didn't r
 the secrets to be passed to the driver, but instead one that could read from keyring
 files instead.
 
-Forked from [Brindster/docker-plugin-cephfs](https://github.com/Brindster/docker-plugin-cephfs) specifically to address better security of cephfs clients by removing the need to provide a cephfs client at minimum read access to / of the cephfs filesystem. 
+Forked from [Brindster/docker-plugin-cephfs](https://github.com/Brindster/docker-plugin-cephfs) /[hub.docker.com](https://hub.docker.com/r/brindster/docker-plugin-cephfs) specifically to address better security of cephfs clients by removing the need to provide a cephfs client at minimum read access to / of the cephfs filesystem. 
 
 ## Requirements
 Since this plugin reads from your keyring files, it requires the folder `/etc/ceph` to
@@ -59,7 +59,7 @@ protected from myself.
 
 ## Installation
 ```shell script
-docker plugin install --alias cephfs brindster/docker-plugin-cephfs \
+docker plugin install --alias cephfs dwarfsoft/docker-plugin-cephfs \
 CLUSTER_NAME=ceph \
 CLIENT_NAME=admin \
 SERVERS=ceph1,ceph2,ceph3
@@ -121,8 +121,8 @@ volumes:
         driver_opts:
             client_name: dockeruser
             keyring: /etc/ceph/dockeruser.keyring
-            mount_opts: mds_namespace=example
-            remote_path: /shared_data
+            mount_opts: mds_namespace=ceph_fs
+            remote_path: /volumes/mygroup/myvolume/789abc39-a84e-91ce-1234-321fa7a12345
             servers: 192.168.1.10,ceph-mon.internal.example.com:16789
             create_mount: true
 ```
