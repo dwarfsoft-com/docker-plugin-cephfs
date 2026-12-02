@@ -3,6 +3,8 @@ Inspired by other similar plugins, I wanted a docker volume plugin that didn't r
 the secrets to be passed to the driver, but instead one that could read from keyring
 files instead.
 
+Forked from [Brindster/docker-plugin-cephfs](https://github.com/Brindster/docker-plugin-cephfs) specifically to address better security of cephfs clients by removing the need to provide a cephfs client at minimum read access to / of the cephfs filesystem. 
+
 ## Requirements
 Since this plugin reads from your keyring files, it requires the folder `/etc/ceph` to
 exist and be readable by the docker user. Keyring files should be stored in this folder
@@ -18,6 +20,42 @@ ceph auth get-or-create client.dockeruser mon 'allow r' osd 'allow rw' mds 'allo
 > /etc/ceph/ceph.client.dockeruser.keyring
 ```
 Then, copy over this keyring file to your docker hosts.
+
+### FORK UPDATE - What's different in dwarfsoft/docker-plugin-cephfs
+Preferably for security the better method is to first create volumes/subvolumes and then 
+get-or-create the client to provide the path to that path using 
+`ceph fs subvolumegroup create <ceph_fs_name> <subvolume_group_name>` followed by 
+`ceph fs subvolume create <ceph_fs_name> <volume_name> --group_name <subvolume_group_name>`, 
+and then extracting the full path to that location through 
+`ceph fs subvolume getpath <ceph_fs_name> <volume_name> <subvolume_group_name>`.
+
+```shell script
+ceph fs subvolumegroup create ceph_fs mygroup
+ceph fs subvolume create ceph_fs myvolume --group_name mygroup
+# Get the path to the volume:
+volume_dir=$(ceph fs subvolume getpath ceph_fs myvolume mygroup)
+```
+
+To now provide the authorization first by running 
+`ceph auth get-or-create <client_name>` (here I specify key-type to avoid warnings about 
+unsecure aes keytypes), then follow that up with 
+`ceph fs authorize <ceph_fs_name> <client_name> <volume_dir> rw`:
+
+```shell script
+# Provide access for auth client to the location on the mds:
+ceph auth get-or-create myclient --key-type=aes256k 
+ceph fs authorize ceph_fs myclient $volume_dir rw 
+```
+
+### Why? Justifications
+I have been using this in docker swarm for almost a year, across hundreds of volume paths and at least 50 cephfs clients. 
+I noticed if I happened to create a volume with the wrong client for the path I required that it still had read access.
+Brindster built the plugin on the assumption that the / access would be rw and the plugin could then force create
+a path if it did not yet exist. My workflow had the volumes and subvolume groups pre-created, so I capped my access to 
+include `"/ r "` in the `ceph auth get-or-create` line. This has always felt incorrect from a filesystem access form.
+As an Infrastructure Engineer and managing many different filesystems over my career I operate from the least-privileged 
+position where at all possible. First principles required me to remove the / access for every client to leave my cluster
+protected from myself.
 
 ## Installation
 ```shell script
@@ -66,6 +104,7 @@ The following options are available:
 * *mount_opts*:   Comma separated list of additional mount options
 * *remote_path*:  The path on the remote server to mount to. Defaults to the volume name. 
 * *servers*:      Comma separated list of servers to connect to. Defaults to the value set on the plugin.
+* *create_mount*: Boolean value (true/false: defaults to false if not provided) to return operation to Brindsters default mount steps. If true, read access to / is required for the supplied client.
 
 ```yaml
 version: '3'
@@ -85,4 +124,5 @@ volumes:
             mount_opts: mds_namespace=example
             remote_path: /shared_data
             servers: 192.168.1.10,ceph-mon.internal.example.com:16789
+            create_mount: true
 ```
