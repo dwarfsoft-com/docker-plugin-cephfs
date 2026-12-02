@@ -67,7 +67,15 @@ jobs:
           # Clean Plugin so I can run another docker plugin create
           docker plugin disable "$FULL_TAG" || true
           docker plugin rm -f "$FULL_TAG" || true
-
+          if [[ "${{ steps.meta.outputs.TAG }}" != "latest" ]] ; then
+              FULL_TAG=ghcr.io/${{ steps.meta.outputs.OWNER_LC }}/${{ env.PLUGIN_NAME }}:latest
+              docker plugin create $FULL_TAG ./plugin
+              docker plugin push $FULL_TAG
+              # Clean Plugin so I can run another docker plugin create
+              docker plugin disable "$FULL_TAG" || true
+              docker plugin rm -f "$FULL_TAG" || true
+          fi
+          
       - name: Log in to Docker Hub
         uses: docker/login-action@v4
         with:
@@ -83,6 +91,14 @@ jobs:
           # Clean Plugin so I can run another docker plugin create
           docker plugin disable "$FULL_TAG" || true
           docker plugin rm -f "$FULL_TAG" || true
+          if [[ "${{ steps.meta.outputs.TAG }}" != "latest" ]] ; then
+              FULL_TAG=${{ secrets.DOCKERHUB_USERNAME }}/${{ env.PLUGIN_NAME }}:latest
+              docker plugin create $FULL_TAG ./plugin
+              docker plugin push $FULL_TAG
+              # Clean Plugin so I can run another docker plugin create
+              docker plugin disable "$FULL_TAG" || true
+              docker plugin rm -f "$FULL_TAG" || true
+          fi
           
       - name: Docker Hub Description
         uses: peter-evans/dockerhub-description@v5
