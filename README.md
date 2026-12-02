@@ -58,6 +58,7 @@ position where at all possible. First principles required me to remove the / acc
 protected from myself.
 
 ## Installation
+### Installing from Docker Hub
 ```shell script
 docker plugin install --alias cephfs dwarfsoft/docker-plugin-cephfs \
 CLUSTER_NAME=ceph \
@@ -65,6 +66,14 @@ CLIENT_NAME=admin \
 SERVERS=ceph1,ceph2,ceph3
 ```
 
+### Installing from GHCR.io
+```shell script
+docker plugin install --alias cephfs ghcr.io/dwarfsoft-com/docker-plugin-cephfs \
+CLUSTER_NAME=ceph \
+CLIENT_NAME=admin \
+SERVERS=ceph1,ceph2,ceph3
+```
+### Common Installation Settings
 There are three settings that can be modified on the plugin during installation. These
 settings act as default values, all of them are overridable when creating volumes.
 * *CLUSTER_NAME* is the default name of the cluster. Defaults to _ceph_.
