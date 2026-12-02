@@ -1,0 +1,54 @@
+name: Build and Push Docker Plugin
+
+on:
+  push:
+    tags:
+      - 'v*' # Triggers when you push a version tag
+  workflow_dispatch: # Required for the "Run workflow" button
+
+env:
+  PLUGIN_NAME: ${{ github.repository }} # Resolves to owner/repo (must be lowercase)
+  TARGETS_REGISTRY: '["ghcr.io", "docker.io"]'
+  TARGETS_TAG: '["","latest"]'
+
+jobs:
+  build-and-push-plugin:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Extract tag version
+        id: tag
+        run: echo "VERSION=${GITHUB_REF#refs/tags/}" >> $GITHUB_OUTPUT
+      
+      - name: Extract registry hostname and lowercase repo
+        id: prep
+        run: |
+          # Strip http:// or https:// from server URL
+          REGISTRY=$(echo "${{ github.server_url }}" | sed -E 's|^https?://||')
+          # Ensure repository path is lowercase (Docker requirement)
+          REPO=$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')
+          echo "registry=$REGISTRY" >> $GITHUB_OUTPUT
+          echo "image_name=$REGISTRY/$REPO" >> $GITHUB_OUTPUT
+          
+      - name: Set cleaned tag environment variable
+        env:
+          RAW_TAG: ${{ vars.MY_TAG }} # Or ${{ github.ref_name }}
+        run: |
+          # Example 1: Remove a leading 'v' (e.g., v1.2.3 -> 1.2.3)
+          CLEAN_TAG="${RAW_TAG#v}"
+          
+          # Example 2: Remove a prefix like 'release-' (e.g., release-1.2.3 -> 1.2.3)
+          # CLEAN_TAG="${RAW_TAG#release-}"
+          
+          # Example 3: Remove a suffix like '-beta' (e.g., 1.2.3-beta -> 1.2.3)
+          # CLEAN_TAG="${RAW_TAG%-beta}"
+          
+          echo "APP_VERSION=$CLEAN_TAG" >> "$GITHUB_ENV"
+        
+      - name: Use the new environment variable
+        run: |
+          echo "Version is: $APP_VERSION"
+          echo "Or via context: ${{ env.APP_VERSION }}"
+          
