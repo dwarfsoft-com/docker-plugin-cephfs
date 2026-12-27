@@ -5,10 +5,10 @@ import (
 	"log"
 	"os"
 	"path"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
-	"strconv"
 
 	"github.com/boltdb/bolt"
 	plugin "github.com/docker/go-plugins-helpers/volume"
@@ -49,6 +49,7 @@ type Driver struct {
 type Mounter interface {
 	Mount(source string, target string, fstype string, data string) error
 	Unmount(target string) error
+	IsMounted(target string) (bool, error)
 }
 
 type DirectoryMaker interface {
@@ -208,8 +209,14 @@ func (d Driver) Remove(req *plugin.RemoveRequest) error {
 		log.Printf("Volume to remove: %+v\n", vol)
 	}
 
-	if vol.Connections > 0 {
-		return fmt.Errorf("volume is still mounted")
+	if vol.Connections > 0 && vol.MountPoint != "" {
+		mounted, err := d.mnt.IsMounted(vol.MountPoint)
+		if err != nil {
+			return fmt.Errorf("could not check mount status: %s", err)
+		}
+		if mounted {
+			return fmt.Errorf("volume is still mounted")
+		}
 	}
 
 	err = d.Update(func(tx *bolt.Tx) error {
@@ -380,8 +387,8 @@ func (d Driver) mountVolume(v *Volume, mnt string) error {
 	if v.MountOpts != "" {
 		opts = opts + "," + v.MountOpts
 	}
-    
-    if v.CreateMount {
+
+	if v.CreateMount {
 		connStr := CephConnStr(v.Servers, "/")
 		if err = d.mnt.Mount(connStr, mountPoint, "ceph", opts); err != nil {
 			return fmt.Errorf("error mounting source %s to target %s: %s", connStr, mountPoint, err)
@@ -389,7 +396,7 @@ func (d Driver) mountVolume(v *Volume, mnt string) error {
 	}
 	if v.RemotePath != "" && v.RemotePath != "/" {
 		desiredMount := path.Join(mountPoint, v.RemotePath)
-    
+
 		if !d.dir.IsDir(desiredMount) {
 			if err := d.dir.MakeDir(desiredMount, 0755); err != nil {
 				return fmt.Errorf("unable to make remote mount: %s", err)
@@ -423,9 +430,15 @@ func (d Driver) unmountVolume(v *Volume) error {
 
 	v.Connections--
 	if v.Connections <= 0 {
-		err := d.mnt.Unmount(v.MountPoint)
+		mounted, err := d.mnt.IsMounted(v.MountPoint)
 		if err != nil {
-			return fmt.Errorf("failed unmounting volume: %s", err)
+			return fmt.Errorf("could not check mount status: %s", err)
+		}
+
+		if mounted {
+			if err := d.mnt.Unmount(v.MountPoint); err != nil {
+				return fmt.Errorf("failed unmounting volume: %s", err)
+			}
 		}
 
 		v.MountPoint = ""
@@ -433,6 +446,62 @@ func (d Driver) unmountVolume(v *Volume) error {
 	}
 
 	return nil
+}
+
+func (d Driver) reconcileMounts() error {
+	return d.Update(func(tx *bolt.Tx) error {
+		b := tx.Bucket(bucket)
+		if b == nil {
+			return nil
+		}
+
+		stale := make(map[string][]byte)
+		err := b.ForEach(func(k, v []byte) error {
+			vol, err := unserialize(v)
+			if err != nil {
+				return err
+			}
+
+			if vol.MountPoint == "" && vol.Connections == 0 {
+				return nil
+			}
+
+			mounted := false
+			if vol.MountPoint != "" {
+				mounted, err = d.mnt.IsMounted(vol.MountPoint)
+				if err != nil {
+					log.Printf("Warning: could not check mount status for %s (%s): %s", string(k), vol.MountPoint, err)
+					return nil
+				}
+			}
+
+			if !mounted {
+				if d.DebugMode {
+					log.Printf("Clearing stale mount state for volume %s (was %s, connections=%d)\n", string(k), vol.MountPoint, vol.Connections)
+				}
+				vol.MountPoint = ""
+				vol.Connections = 0
+				enc, err := serialize(*vol)
+				if err != nil {
+					return err
+				}
+				stale[string(k)] = enc
+			}
+
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+
+		for name, enc := range stale {
+			if err := b.Put([]byte(name), enc); err != nil {
+				return err
+			}
+		}
+
+		return nil
+	})
 }
 
 func (d Driver) secret(v Volume) (string, error) {
@@ -491,5 +560,10 @@ func NewDriver(db *bolt.DB) Driver {
 		dir:         osDirectoryMaker{},
 		DB:          db,
 	}
+
+	if err := driver.reconcileMounts(); err != nil {
+		log.Printf("Warning: could not reconcile mounts on startup: %s", err)
+	}
+
 	return driver
 }
