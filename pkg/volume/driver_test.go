@@ -197,6 +197,34 @@ func TestDriver_Create(t *testing.T) {
 			RemotePath:  "test.8",
 			Keyring:     "/etc/ceph/dev.client.admin.keyring",
 		}},
+		{"with subfolder", drv, args{&plugin.CreateRequest{Name: "test.9", Options: map[string]string{"remote_path": "/volumes/group/vol", "subfolder": "app/data"}}}, false, &Volume{
+			ClientName:  defaultClientName,
+			Servers:     []string{"localhost"},
+			ClusterName: defaultClusterName,
+			ConfigPath:  defaultConfigPath,
+			RemotePath:  "/volumes/group/vol",
+			Subfolder:   "app/data",
+			Keyring:     "/etc/ceph/ceph.client.admin.keyring",
+		}},
+		{"with subfolder slashes", drv, args{&plugin.CreateRequest{Name: "test.10", Options: map[string]string{"remote_path": "/volumes/group/vol", "subfolder": "/app/data/"}}}, false, &Volume{
+			ClientName:  defaultClientName,
+			Servers:     []string{"localhost"},
+			ClusterName: defaultClusterName,
+			ConfigPath:  defaultConfigPath,
+			RemotePath:  "/volumes/group/vol",
+			Subfolder:   "app/data",
+			Keyring:     "/etc/ceph/ceph.client.admin.keyring",
+		}},
+		{"with blank subfolder", drv, args{&plugin.CreateRequest{Name: "test.11", Options: map[string]string{"remote_path": "/volumes/group/vol", "subfolder": ""}}}, false, &Volume{
+			ClientName:  defaultClientName,
+			Servers:     []string{"localhost"},
+			ClusterName: defaultClusterName,
+			ConfigPath:  defaultConfigPath,
+			RemotePath:  "/volumes/group/vol",
+			Subfolder:   "",
+			Keyring:     "/etc/ceph/ceph.client.admin.keyring",
+		}},
+		{"with invalid subfolder traversal", drv, args{&plugin.CreateRequest{Name: "test.12", Options: map[string]string{"remote_path": "/volumes/group/vol", "subfolder": "../secret"}}}, true, nil},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -211,7 +239,7 @@ func TestDriver_Create(t *testing.T) {
 			}
 			if err := d.Create(tt.args.req); (err != nil) != tt.wantErr {
 				t.Errorf("Create() error = %v, wantErr %v", err, tt.wantErr)
-			} else {
+			} else if !tt.wantErr {
 				got, err := d.fetchVol(tt.args.req.Name)
 				if err != nil {
 					t.Errorf("Create() fetchVol: %s", err)
@@ -488,6 +516,12 @@ func TestDriver_Remove(t *testing.T) {
 			Status:      nil,
 			Connections: 0,
 		},
+		{
+			MountPoint:  "/var/lib/docker-volumes/STALE-MOUNT-ID",
+			CreatedAt:   "2019-03-03T03:03:03Z",
+			Status:      nil,
+			Connections: 1,
+		},
 	}
 	must(func() error { return prepareMockData(db, vols) })
 
@@ -495,21 +529,27 @@ func TestDriver_Remove(t *testing.T) {
 		req *plugin.RemoveRequest
 	}
 	tests := []struct {
-		name    string
-		args    args
-		wantErr bool
+		name      string
+		args      args
+		isMounted bool
+		wantErr   bool
 	}{
-		{"mounted", args{&plugin.RemoveRequest{Name: "test.1"}}, true},
-		{"not mounted", args{&plugin.RemoveRequest{Name: "test.2"}}, false},
-		{"non existing", args{&plugin.RemoveRequest{Name: "test.3"}}, true},
+		{"mounted", args{&plugin.RemoveRequest{Name: "test.1"}}, true, true},
+		{"not mounted", args{&plugin.RemoveRequest{Name: "test.2"}}, false, false},
+		{"stale mount", args{&plugin.RemoveRequest{Name: "test.3"}}, false, false},
+		{"non existing", args{&plugin.RemoveRequest{Name: "test.4"}}, false, true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			d := Driver{mnt: &mockMounter{}, DB: db}
+			mnt := &mockMounter{IsMountedResponse: tt.isMounted}
+			d := Driver{mnt: mnt, DB: db}
 			err := d.Remove(tt.args.req)
 			if (err != nil) != tt.wantErr {
 				t.Errorf("Remove() error = %v, wantErr %v", err, tt.wantErr)
 				return
+			}
+			if mnt.receivedCall("Unmount") {
+				t.Errorf("Remove() unexpectedly called Unmount")
 			}
 			if err == nil {
 				_ = db.View(func(tx *bolt.Tx) error {
@@ -567,7 +607,7 @@ func TestDriver_Unmount(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			d := Driver{mnt: &mockMounter{UnmountResponse: tt.umntResp}, DB: db}
+			d := Driver{mnt: &mockMounter{IsMountedResponse: true, UnmountResponse: tt.umntResp}, DB: db}
 			err := d.Unmount(tt.args.req)
 			if (err != nil) != tt.wantErr {
 				t.Errorf("Unmount() error = %v, wantErr %v", err, tt.wantErr)
@@ -832,8 +872,136 @@ func TestDriver_mountVolume_keyringMissingKey(t *testing.T) {
 	}
 }
 
-func TestDriver_unmountVolume_singleConnection(t *testing.T) {
+func Test_sanitizeSubfolder(t *testing.T) {
+	tests := []struct {
+		name    string
+		input   string
+		want    string
+		wantErr bool
+	}{
+		{"empty", "", "", false},
+		{"whitespace", "   ", "", false},
+		{"root slash", "/", "", false},
+		{"dot", ".", "", false},
+		{"simple", "app", "app", false},
+		{"nested", "app/data", "app/data", false},
+		{"leading and trailing slashes", "/app/data/", "app/data", false},
+		{"dot prefix", "./app/data", "app/data", false},
+		{"traversal", "../secret", "", true},
+		{"nested traversal", "app/../../secret", "", true},
+		{"bare dotdot", "..", "", true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := sanitizeSubfolder(tt.input)
+			if (err != nil) != tt.wantErr {
+				t.Errorf("sanitizeSubfolder(%q) error = %v, wantErr %v", tt.input, err, tt.wantErr)
+				return
+			}
+			if got != tt.want {
+				t.Errorf("sanitizeSubfolder(%q) = %q, want %q", tt.input, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestDriver_mountVolume_withSubfolder(t *testing.T) {
 	mnt := mockMounter{}
+	dir := mockDirectoryMaker{MakeTempDirResponse: MakeTempDirResponse{"/tmp/docker-plugin-cephfs_mnt", nil}}
+	drv := Driver{
+		MountPath: plugin.DefaultDockerRootDirectory,
+		DB:        &bolt.DB{},
+		mnt:       &mnt,
+		dir:       &dir,
+	}
+
+	keyring, cleanup := prepareKeyring("[client.admin]\nkey = ABC123")
+	defer must(cleanup)
+
+	vol := &Volume{
+		ClientName: "admin",
+		Keyring:    keyring,
+		Servers:    []string{"localhost"},
+		RemotePath: "/volumes/mygroup/myvolume/uuid",
+		Subfolder:  "app/data",
+	}
+
+	got := drv.mountVolume(vol, "B1BF0ABD-85A6-4004-A10F-326D8F0C4C6F")
+	if got != nil {
+		t.Errorf("mountVolume() error = %s, expected nil", got)
+		return
+	}
+
+	if !mnt.receivedCallWithArgs("Mount", "localhost:/volumes/mygroup/myvolume/uuid", "/tmp/docker-plugin-cephfs_mnt", "ceph", "name=admin,secret=ABC123") {
+		t.Errorf("mountVolume() did not mount base remote_path to temp dir")
+		return
+	}
+
+	if !dir.receivedCallWithArgs("MakeDir", "/tmp/docker-plugin-cephfs_mnt/app/data", os.FileMode(0755)) {
+		t.Errorf("mountVolume() did not create subfolder inside temp dir")
+		return
+	}
+
+	if !mnt.receivedCallWithArgs("Unmount", "/tmp/docker-plugin-cephfs_mnt") {
+		t.Errorf("mountVolume() did not unmount temp dir")
+		return
+	}
+
+	if !mnt.receivedCallWithArgs("Mount", "localhost:/volumes/mygroup/myvolume/uuid/app/data", "/var/lib/docker-volumes/B1BF0ABD-85A6-4004-A10F-326D8F0C4C6F", "ceph", "name=admin,secret=ABC123") {
+		t.Errorf("mountVolume() did not mount subfolder to target mountpoint")
+	}
+}
+
+func TestDriver_mountVolume_withSubfolderAndCreateMount(t *testing.T) {
+	mnt := mockMounter{}
+	dir := mockDirectoryMaker{MakeTempDirResponse: MakeTempDirResponse{"/tmp/docker-plugin-cephfs_mnt", nil}}
+	drv := Driver{
+		MountPath: plugin.DefaultDockerRootDirectory,
+		DB:        &bolt.DB{},
+		mnt:       &mnt,
+		dir:       &dir,
+	}
+
+	keyring, cleanup := prepareKeyring("[client.admin]\nkey = ABC123")
+	defer must(cleanup)
+
+	vol := &Volume{
+		ClientName:  "admin",
+		Keyring:     keyring,
+		Servers:     []string{"localhost"},
+		RemotePath:  "/volumes/mygroup/myvolume/uuid",
+		Subfolder:   "app/data",
+		CreateMount: true,
+	}
+
+	got := drv.mountVolume(vol, "B1BF0ABD-85A6-4004-A10F-326D8F0C4C6F")
+	if got != nil {
+		t.Errorf("mountVolume() error = %s, expected nil", got)
+		return
+	}
+
+	if !mnt.receivedCallWithArgs("Mount", "localhost:/", "/tmp/docker-plugin-cephfs_mnt", "ceph", "name=admin,secret=ABC123") {
+		t.Errorf("mountVolume() did not mount root to temp dir")
+		return
+	}
+
+	if !dir.receivedCallWithArgs("MakeDir", "/tmp/docker-plugin-cephfs_mnt/volumes/mygroup/myvolume/uuid/app/data", os.FileMode(0755)) {
+		t.Errorf("mountVolume() did not create full remote_path + subfolder inside temp dir")
+		return
+	}
+
+	if !mnt.receivedCallWithArgs("Unmount", "/tmp/docker-plugin-cephfs_mnt") {
+		t.Errorf("mountVolume() did not unmount temp dir")
+		return
+	}
+
+	if !mnt.receivedCallWithArgs("Mount", "localhost:/volumes/mygroup/myvolume/uuid/app/data", "/var/lib/docker-volumes/B1BF0ABD-85A6-4004-A10F-326D8F0C4C6F", "ceph", "name=admin,secret=ABC123") {
+		t.Errorf("mountVolume() did not mount subfolder to target mountpoint")
+	}
+}
+
+func TestDriver_unmountVolume_singleConnection(t *testing.T) {
+	mnt := mockMounter{IsMountedResponse: true}
 	dir := mockDirectoryMaker{}
 	drv := Driver{DB: &bolt.DB{}, mnt: &mnt, dir: &dir}
 
@@ -891,7 +1059,7 @@ func TestDriver_unmountVolume_multipleConnections(t *testing.T) {
 func TestDriver_unmountVolume_failedUnmount(t *testing.T) {
 	want := errors.New("file in use")
 
-	mnt := mockMounter{UnmountResponse: want}
+	mnt := mockMounter{IsMountedResponse: true, UnmountResponse: want}
 	dir := mockDirectoryMaker{}
 	drv := Driver{DB: &bolt.DB{}, mnt: &mnt, dir: &dir}
 
@@ -903,14 +1071,107 @@ func TestDriver_unmountVolume_failedUnmount(t *testing.T) {
 	}
 }
 
+func TestDriver_unmountVolume_staleMount(t *testing.T) {
+	mnt := mockMounter{IsMountedResponse: false}
+	dir := mockDirectoryMaker{}
+	drv := Driver{DB: &bolt.DB{}, mnt: &mnt, dir: &dir}
+
+	vol := &Volume{Connections: 1, MountPoint: "/mnt/test"}
+
+	got := drv.unmountVolume(vol)
+	if got != nil {
+		t.Errorf("unmountVolume() error = %s, expected nil", got)
+		return
+	}
+
+	if vol.Connections != 0 {
+		t.Errorf("unmountVolume() vol.Connections was not reset")
+		return
+	}
+
+	if vol.MountPoint != "" {
+		t.Errorf("unmountVolume() vol.MountPoint was not set blank")
+		return
+	}
+
+	if mnt.receivedCall("Unmount") {
+		t.Errorf("unmountVolume() unexpectedly called Unmount")
+	}
+}
+
+func TestDriver_reconcileMounts(t *testing.T) {
+	db := genMockDb()
+	defer must(db.Close)
+
+	vols := []Volume{
+		{
+			MountPoint:  "/var/lib/docker-volumes/STALE-MOUNT",
+			CreatedAt:   "2019-01-01T01:01:01Z",
+			Connections: 1,
+		},
+		{
+			MountPoint:  "",
+			CreatedAt:   "2019-02-02T02:02:02Z",
+			Connections: 2,
+		},
+	}
+	must(func() error { return prepareMockData(db, vols) })
+
+	// 1. When IsMounted returns false, both stale entries should be cleared.
+	d := Driver{
+		mnt: &mockMounter{IsMountedResponse: false},
+		DB:  db,
+	}
+	if err := d.reconcileMounts(); err != nil {
+		t.Fatalf("reconcileMounts() error = %v, want nil", err)
+	}
+
+	for _, name := range []string{"test.1", "test.2"} {
+		got, err := d.fetchVol(name)
+		if err != nil {
+			t.Fatalf("fetchVol(%s) error = %v", name, err)
+		}
+		if got.MountPoint != "" || got.Connections != 0 {
+			t.Errorf("%s not cleared: got MountPoint=%q Connections=%d", name, got.MountPoint, got.Connections)
+		}
+	}
+
+	// 2. When IsMounted returns true, an active mount should be preserved.
+	must(func() error {
+		return prepareMockData(db, []Volume{{
+			MountPoint:  "/var/lib/docker-volumes/ACTIVE-MOUNT",
+			CreatedAt:   "2019-03-03T03:03:03Z",
+			Connections: 1,
+		}})
+	})
+
+	dActive := Driver{
+		mnt: &mockMounter{IsMountedResponse: true},
+		DB:  db,
+	}
+	if err := dActive.reconcileMounts(); err != nil {
+		t.Fatalf("reconcileMounts() error = %v, want nil", err)
+	}
+
+	got, err := dActive.fetchVol("test.1")
+	if err != nil {
+		t.Fatalf("fetchVol(test.1) error = %v", err)
+	}
+	if got.MountPoint != "/var/lib/docker-volumes/ACTIVE-MOUNT" || got.Connections != 1 {
+		t.Errorf("active mount altered: got MountPoint=%q Connections=%d", got.MountPoint, got.Connections)
+	}
+}
+
 type call struct {
 	method string
 	args   []interface{}
 }
 
 type mockMounter struct {
-	MountResponse   error
-	UnmountResponse error
+	MountResponse     error
+	UnmountResponse   error
+	IsMountedResponse bool
+	IsMountedError    error
 
 	calls []call
 }
@@ -923,6 +1184,11 @@ func (m *mockMounter) Mount(source string, target string, fstype string, data st
 func (m *mockMounter) Unmount(target string) error {
 	m.calls = append(m.calls, call{"Unmount", []interface{}{target}})
 	return m.UnmountResponse
+}
+
+func (m *mockMounter) IsMounted(target string) (bool, error) {
+	m.calls = append(m.calls, call{"IsMounted", []interface{}{target}})
+	return m.IsMountedResponse, m.IsMountedError
 }
 
 func (m mockMounter) receivedCall(method string) bool {
