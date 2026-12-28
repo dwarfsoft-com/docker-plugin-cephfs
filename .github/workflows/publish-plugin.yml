@@ -2,9 +2,17 @@ name: Build and Push Docker Plugin
 
 on:
   push:
-    #branches: [master]
+    branches: #[master]
+      - '**' # Runs on all branches (or list specific ones like master, dev, feat/*)
     tags:
       - 'v[0-9]+\.[0-9]+\.[0-9]+' # Triggers when you push a version tag of \d+.\d+.\d+
+
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Custom tag name (e.g., v1.0.0)'
+        required: false # Change to false so branch pushes don't conflict
+        type: string
 
 env:
   PLUGIN_NAME: docker-plugin-cephfs
@@ -18,24 +26,46 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         
       - name: Print tag name
         run: echo "Triggered by tag ${{ github.ref_name }}"
         
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
-
-      - name: Extract plugin version tag
+        
+      # - name: Determine plugin tag
+      #   id: tag
+      #   run: |
+      #     if [ -n "${{ inputs.tag }}" ]; then
+      #       VERSION="${{ inputs.tag }}"
+      #     elif [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+      #       VERSION="${GITHUB_REF#refs/tags/}"
+      #     elif [ "${GITHUB_REF_NAME}" == "master" ]; then
+      #       VERSION="latest"
+      #     else
+      #       VERSION="dev"
+      #     fi
+      #     echo "VERSION=$VERSION" >> $GITHUB_OUTPUT
+      #     # GHCR requires lowercase owner/repo names
+      #     echo "OWNER_LC=$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')" >> $GITHUB_OUTPUT
+          
+      - name: Extract metadata
         id: meta
         run: |
-          if [[ "${{ github.ref }}" == refs/tags/* ]]; then
-            echo "TAG=${GITHUB_REF#refs/tags/}" >> $GITHUB_OUTPUT
+          OWNER_LC=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
+          echo "OWNER_LC=$OWNER_LC" >> $GITHUB_OUTPUT
+
+          if [ -n "${{ inputs.tag }}" ]; then
+            TAG="${{ inputs.tag }}"
+          elif [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+          elif [ "${GITHUB_REF_NAME}" == "master" ]; then
+            TAG="latest"
           else
-            echo "TAG=latest" >> $GITHUB_OUTPUT
+            TAG="dev"
           fi
-          # GHCR requires lowercase owner/repo names
-          echo "OWNER_LC=$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')" >> $GITHUB_OUTPUT
+          echo "TAG=$TAG" >> $GITHUB_OUTPUT
 
       - name: Build plugin rootfs and package
         run: |
@@ -58,46 +88,32 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Create and push GHCR package
-        run: |
-          # 4. Create the plugin for GHCR
-          FULL_TAG=ghcr.io/${{ steps.meta.outputs.OWNER_LC }}/${{ env.PLUGIN_NAME }}:${{ steps.meta.outputs.TAG }}
-          docker plugin create $FULL_TAG ./plugin
-          docker plugin push $FULL_TAG
-          # Clean Plugin so I can run another docker plugin create
-          docker plugin disable "$FULL_TAG" || true
-          docker plugin rm -f "$FULL_TAG" || true
-          if [[ "${{ steps.meta.outputs.TAG }}" != "latest" ]] ; then
-              FULL_TAG=ghcr.io/${{ steps.meta.outputs.OWNER_LC }}/${{ env.PLUGIN_NAME }}:latest
-              docker plugin create $FULL_TAG ./plugin
-              docker plugin push $FULL_TAG
-              # Clean Plugin so I can run another docker plugin create
-              docker plugin disable "$FULL_TAG" || true
-              docker plugin rm -f "$FULL_TAG" || true
-          fi
-          
       - name: Log in to Docker Hub
         uses: docker/login-action@v4
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      - name: Create and push Docker Hub package
+      - name: Install crane
+        uses: imjasonh/setup-crane@v0.4
+
+      - name: Build once and push to GHCR and Docker Hub
         run: |
-          # 5. Create the plugin for Docker Hub
-          FULL_TAG=${{ secrets.DOCKERHUB_USERNAME }}/${{ env.PLUGIN_NAME }}:${{ steps.meta.outputs.TAG }}
-          docker plugin create $FULL_TAG ./plugin
-          docker plugin push $FULL_TAG
-          # Clean Plugin so I can run another docker plugin create
-          docker plugin disable "$FULL_TAG" || true
-          docker plugin rm -f "$FULL_TAG" || true
-          if [[ "${{ steps.meta.outputs.TAG }}" != "latest" ]] ; then
-              FULL_TAG=${{ secrets.DOCKERHUB_USERNAME }}/${{ env.PLUGIN_NAME }}:latest
-              docker plugin create $FULL_TAG ./plugin
-              docker plugin push $FULL_TAG
-              # Clean Plugin so I can run another docker plugin create
-              docker plugin disable "$FULL_TAG" || true
-              docker plugin rm -f "$FULL_TAG" || true
+          TAG="${{ steps.meta.outputs.TAG }}"
+          GHCR_REPO="ghcr.io/${{ steps.meta.outputs.OWNER_LC }}/${{ env.PLUGIN_NAME }}"
+          DH_REPO="${{ secrets.DOCKERHUB_USERNAME }}/${{ env.PLUGIN_NAME }}"
+
+          # 1. Build and push once to GHCR
+          docker plugin create "${GHCR_REPO}:${TAG}" ./plugin
+          docker plugin push "${GHCR_REPO}:${TAG}"
+
+          # 2. Copy the exact plugin manifest from GHCR to Docker Hub
+          crane copy "${GHCR_REPO}:${TAG}" "${DH_REPO}:${TAG}"
+
+          # 3. Also tag as 'latest' on both registries for versioned releases
+          if [[ "$TAG" != "latest" && "$TAG" != "dev" ]]; then
+            crane tag "${GHCR_REPO}:${TAG}" latest
+            crane copy "${GHCR_REPO}:${TAG}" "${DH_REPO}:latest"
           fi
           
       - name: Docker Hub Description
