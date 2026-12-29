@@ -225,6 +225,45 @@ func TestDriver_Create(t *testing.T) {
 			Keyring:     "/etc/ceph/ceph.client.admin.keyring",
 		}},
 		{"with invalid subfolder traversal", drv, args{&plugin.CreateRequest{Name: "test.12", Options: map[string]string{"remote_path": "/volumes/group/vol", "subfolder": "../secret"}}}, true, nil},
+		{"with snapshot_mode snap", drv, args{&plugin.CreateRequest{Name: "test.13", Options: map[string]string{
+			"remote_path":   "/volumes/mygroup/myvol/uuid-123",
+			"mount_opts":    "mds_namespace=ceph_fs",
+			"snapshot_mode": "snap",
+		}}}, false, &Volume{
+			ClientName:     defaultClientName,
+			Servers:        []string{"localhost"},
+			ClusterName:    defaultClusterName,
+			ConfigPath:     defaultConfigPath,
+			RemotePath:     "/volumes/mygroup/myvol/uuid-123",
+			MountOpts:      "mds_namespace=ceph_fs",
+			Keyring:        "/etc/ceph/ceph.client.admin.keyring",
+			SnapshotMode:   "snap",
+			SnapshotRO:     true,
+			CephFS:         "ceph_fs",
+			SubvolumeGroup: "mygroup",
+			SubvolumeName:  "myvol",
+		}},
+		{"with snapshot_mode clone writable", drv, args{&plugin.CreateRequest{Name: "test.14", Options: map[string]string{
+			"remote_path":   "/volumes/_nogroup/myvol/uuid-456",
+			"ceph_fs":       "cephfs",
+			"snapshot_mode": "clone",
+			"snapshot_ro":   "false",
+		}}}, false, &Volume{
+			ClientName:     defaultClientName,
+			Servers:        []string{"localhost"},
+			ClusterName:    defaultClusterName,
+			ConfigPath:     defaultConfigPath,
+			RemotePath:     "/volumes/_nogroup/myvol/uuid-456",
+			Keyring:        "/etc/ceph/ceph.client.admin.keyring",
+			SnapshotMode:   "clone",
+			SnapshotRO:     false,
+			CephFS:         "cephfs",
+			SubvolumeGroup: "",
+			SubvolumeName:  "myvol",
+		}},
+		{"invalid snapshot_mode", drv, args{&plugin.CreateRequest{Name: "test.15", Options: map[string]string{"snapshot_mode": "bogus"}}}, true, nil},
+		{"snapshot_mode missing ceph_fs", drv, args{&plugin.CreateRequest{Name: "test.16", Options: map[string]string{"snapshot_mode": "snap", "remote_path": "/volumes/g/v/uuid"}}}, true, nil},
+		{"snapshot_mode missing subvolume", drv, args{&plugin.CreateRequest{Name: "test.17", Options: map[string]string{"snapshot_mode": "clone", "ceph_fs": "cephfs"}}}, true, nil},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1337,4 +1376,263 @@ func must(fn func() error) {
 	}
 
 	panic(err)
+}
+
+
+type mockCephCLI struct {
+	CreateSnapshotError    error
+	DeleteSnapshotError    error
+	CloneSnapshotError     error
+	WaitCloneCompleteError error
+	GetSubvolumePathResp   string
+	GetSubvolumePathError  error
+	DeleteSubvolumeError   error
+
+	calls []call
+}
+
+func (m *mockCephCLI) CreateSnapshot(cluster, clientName, keyring, fsName, subvol, group, snapName string) error {
+	m.calls = append(m.calls, call{"CreateSnapshot", []interface{}{cluster, clientName, keyring, fsName, subvol, group, snapName}})
+	return m.CreateSnapshotError
+}
+
+func (m *mockCephCLI) DeleteSnapshot(cluster, clientName, keyring, fsName, subvol, group, snapName string) error {
+	m.calls = append(m.calls, call{"DeleteSnapshot", []interface{}{cluster, clientName, keyring, fsName, subvol, group, snapName}})
+	return m.DeleteSnapshotError
+}
+
+func (m *mockCephCLI) CloneSnapshot(cluster, clientName, keyring, fsName, subvol, group, snapName, cloneName, targetGroup string) error {
+	m.calls = append(m.calls, call{"CloneSnapshot", []interface{}{cluster, clientName, keyring, fsName, subvol, group, snapName, cloneName, targetGroup}})
+	return m.CloneSnapshotError
+}
+
+func (m *mockCephCLI) WaitCloneComplete(cluster, clientName, keyring, fsName, cloneName, targetGroup string, timeout time.Duration) error {
+	m.calls = append(m.calls, call{"WaitCloneComplete", []interface{}{cluster, clientName, keyring, fsName, cloneName, targetGroup}})
+	return m.WaitCloneCompleteError
+}
+
+func (m *mockCephCLI) GetSubvolumePath(cluster, clientName, keyring, fsName, subvol, group string) (string, error) {
+	m.calls = append(m.calls, call{"GetSubvolumePath", []interface{}{cluster, clientName, keyring, fsName, subvol, group}})
+	return m.GetSubvolumePathResp, m.GetSubvolumePathError
+}
+
+func (m *mockCephCLI) DeleteSubvolume(cluster, clientName, keyring, fsName, subvol, group string) error {
+	m.calls = append(m.calls, call{"DeleteSubvolume", []interface{}{cluster, clientName, keyring, fsName, subvol, group}})
+	return m.DeleteSubvolumeError
+}
+
+func (m mockCephCLI) receivedCall(method string) bool {
+	for _, c := range m.calls {
+		if c.method == method {
+			return true
+		}
+	}
+	return false
+}
+
+func Test_parseSubvolumeFromPath(t *testing.T) {
+	tests := []struct {
+		path      string
+		wantGroup string
+		wantVol   string
+	}{
+		{"/volumes/mygroup/myvol/789abc", "mygroup", "myvol"},
+		{"/volumes/_nogroup/myvol/789abc", "", "myvol"},
+		{"/other/path", "", ""},
+	}
+	for _, tt := range tests {
+		g, v := parseSubvolumeFromPath(tt.path)
+		if g != tt.wantGroup || v != tt.wantVol {
+			t.Errorf("parseSubvolumeFromPath(%q) = (%q, %q), want (%q, %q)", tt.path, g, v, tt.wantGroup, tt.wantVol)
+		}
+	}
+}
+
+func Test_extractMDSNamespace(t *testing.T) {
+	if got := extractMDSNamespace("ro,mds_namespace=ceph_fs,noatime"); got != "ceph_fs" {
+		t.Errorf("extractMDSNamespace() = %q, want ceph_fs", got)
+	}
+	if got := extractMDSNamespace("ro,noatime"); got != "" {
+		t.Errorf("extractMDSNamespace() = %q, want empty", got)
+	}
+}
+
+func TestDriver_mountVolume_snapshotModeSnap(t *testing.T) {
+	mnt := mockMounter{}
+	dir := mockDirectoryMaker{}
+	ceph := mockCephCLI{}
+	drv := Driver{
+		ClusterName:        "ceph",
+		SnapshotClientName: "snapmgr",
+		SnapshotKeyring:    "/etc/ceph/ceph.client.snapmgr.keyring",
+		MountPath:          plugin.DefaultDockerRootDirectory,
+		DB:                 &bolt.DB{},
+		mnt:                &mnt,
+		dir:                &dir,
+		ceph:               &ceph,
+	}
+
+	keyring, cleanup := prepareKeyring("[client.admin]\nkey = ABC123")
+	defer must(cleanup)
+
+	vol := &Volume{
+		ClientName:     "admin",
+		ClusterName:    "ceph",
+		Keyring:        keyring,
+		Servers:        []string{"localhost"},
+		RemotePath:     "/volumes/mygroup/myvol/uuid",
+		Subfolder:      "app/data",
+		SnapshotMode:   "snap",
+		SnapshotRO:     true,
+		CephFS:         "ceph_fs",
+		SubvolumeGroup: "mygroup",
+		SubvolumeName:  "myvol",
+	}
+
+	if err := drv.mountVolume(vol, "CONT12345678"); err != nil {
+		t.Fatalf("mountVolume() error = %v", err)
+	}
+
+	if !ceph.receivedCall("CreateSnapshot") {
+		t.Errorf("expected CreateSnapshot to be called")
+	}
+	if ceph.receivedCall("CloneSnapshot") {
+		t.Errorf("did not expect CloneSnapshot in snap mode")
+	}
+	if vol.SnapshotName == "" || vol.CloneName != "" {
+		t.Errorf("unexpected SnapshotName=%q CloneName=%q", vol.SnapshotName, vol.CloneName)
+	}
+
+	expectedSource := "localhost:/volumes/mygroup/myvol/uuid/.snap/" + vol.SnapshotName + "/app/data"
+	if !mnt.receivedCallWithArgs("Mount", expectedSource, "/var/lib/docker-volumes/CONT12345678", "ceph", "name=admin,secret=ABC123,ro") {
+		t.Errorf("Mount not called with expected args (%s)", expectedSource)
+	}
+}
+
+func TestDriver_mountVolume_snapshotModeClone(t *testing.T) {
+	mnt := mockMounter{}
+	dir := mockDirectoryMaker{}
+	ceph := mockCephCLI{
+		GetSubvolumePathResp: "/volumes/mygroup/docker-clone-CONT12345678/clone-uuid",
+	}
+	drv := Driver{
+		ClusterName:        "ceph",
+		SnapshotClientName: "snapmgr",
+		SnapshotKeyring:    "/etc/ceph/ceph.client.snapmgr.keyring",
+		MountPath:          plugin.DefaultDockerRootDirectory,
+		DB:                 &bolt.DB{},
+		mnt:                &mnt,
+		dir:                &dir,
+		ceph:               &ceph,
+	}
+
+	keyring, cleanup := prepareKeyring("[client.admin]\nkey = ABC123")
+	defer must(cleanup)
+
+	vol := &Volume{
+		ClientName:     "admin",
+		ClusterName:    "ceph",
+		Keyring:        keyring,
+		Servers:        []string{"localhost"},
+		RemotePath:     "/volumes/mygroup/myvol/uuid",
+		SnapshotMode:   "clone",
+		SnapshotRO:     true,
+		CephFS:         "ceph_fs",
+		SubvolumeGroup: "mygroup",
+		SubvolumeName:  "myvol",
+	}
+
+	if err := drv.mountVolume(vol, "CONT12345678"); err != nil {
+		t.Fatalf("mountVolume() error = %v", err)
+	}
+
+	for _, method := range []string{"CreateSnapshot", "CloneSnapshot", "WaitCloneComplete", "GetSubvolumePath"} {
+		if !ceph.receivedCall(method) {
+			t.Errorf("expected %s to be called", method)
+		}
+	}
+	if vol.SnapshotName == "" || vol.CloneName == "" {
+		t.Errorf("expected SnapshotName and CloneName to be populated")
+	}
+
+	if !mnt.receivedCallWithArgs("Mount", "localhost:/volumes/mygroup/docker-clone-CONT12345678/clone-uuid", "/var/lib/docker-volumes/CONT12345678", "ceph", "name=admin,secret=ABC123,ro") {
+		t.Errorf("Mount not called with expected clone path and ro option")
+	}
+}
+
+func TestDriver_mountVolume_snapshotModeClone_rollbackOnFailure(t *testing.T) {
+	mnt := mockMounter{MountResponse: errors.New("mount failed")}
+	dir := mockDirectoryMaker{}
+	ceph := mockCephCLI{
+		GetSubvolumePathResp: "/volumes/mygroup/clone-1/uuid",
+	}
+	drv := Driver{
+		ClusterName: "ceph",
+		MountPath:   plugin.DefaultDockerRootDirectory,
+		DB:          &bolt.DB{},
+		mnt:         &mnt,
+		dir:         &dir,
+		ceph:        &ceph,
+	}
+
+	keyring, cleanup := prepareKeyring("[client.admin]\nkey = ABC123")
+	defer must(cleanup)
+
+	vol := &Volume{
+		ClientName:     "admin",
+		ClusterName:    "ceph",
+		Keyring:        keyring,
+		Servers:        []string{"localhost"},
+		RemotePath:     "/volumes/mygroup/myvol/uuid",
+		SnapshotMode:   "clone",
+		SnapshotRO:     false,
+		CephFS:         "ceph_fs",
+		SubvolumeGroup: "mygroup",
+		SubvolumeName:  "myvol",
+	}
+
+	if err := drv.mountVolume(vol, "CONT12345678"); err == nil {
+		t.Fatalf("expected error on mount failure")
+	}
+
+	if !ceph.receivedCall("DeleteSubvolume") || !ceph.receivedCall("DeleteSnapshot") {
+		t.Errorf("expected DeleteSubvolume and DeleteSnapshot rollback on mount failure")
+	}
+}
+
+func TestDriver_unmountVolume_snapshotAndCloneCleanup(t *testing.T) {
+	mnt := mockMounter{IsMountedResponse: true}
+	dir := mockDirectoryMaker{}
+	ceph := mockCephCLI{}
+	drv := Driver{
+		DB:   &bolt.DB{},
+		mnt:  &mnt,
+		dir:  &dir,
+		ceph: &ceph,
+	}
+
+	vol := &Volume{
+		Connections:    1,
+		MountPoint:     "/mnt/test",
+		ClusterName:    "ceph",
+		CephFS:         "ceph_fs",
+		SubvolumeGroup: "mygroup",
+		SubvolumeName:  "myvol",
+		SnapshotName:   "docker-snap-1",
+		CloneName:      "docker-clone-1",
+	}
+
+	if err := drv.unmountVolume(vol); err != nil {
+		t.Fatalf("unmountVolume() error = %v", err)
+	}
+
+	if !mnt.receivedCallWithArgs("Unmount", "/mnt/test") {
+		t.Errorf("expected Unmount to be called")
+	}
+	if !ceph.receivedCall("DeleteSubvolume") || !ceph.receivedCall("DeleteSnapshot") {
+		t.Errorf("expected DeleteSubvolume and DeleteSnapshot to be called")
+	}
+	if vol.SnapshotName != "" || vol.CloneName != "" || vol.MountPoint != "" || vol.Connections != 0 {
+		t.Errorf("expected volume snapshot/clone/mount state to be cleared, got %+v", vol)
+	}
 }

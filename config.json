@@ -37,6 +37,18 @@
 			"Description": "Enable verbose logging of operations",
 			"Settable": ["value"],
 			"Value": "0"
+		},
+		{
+			"Name": "SNAPSHOT_CLIENT_NAME",
+			"Description": "Optional dedicated Ceph client name for snapshot and clone management operations",
+			"Settable": ["value"],
+			"Value": ""
+		},
+		{
+			"Name": "SNAPSHOT_KEYRING",
+			"Description": "Optional path to keyring file for snapshot and clone management operations",
+			"Settable": ["value"],
+			"Value": ""
 		}
 	],
 	"mounts": [

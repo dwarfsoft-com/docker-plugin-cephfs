@@ -21,28 +21,38 @@ type Volume struct {
 	CreatedAt  string
 	Status     map[string]interface{}
 
-	MountOpts   string
-	RemotePath  string
-	Subfolder   string
-	Servers     []string
-	ClusterName string
-	ConfigPath  string
-	Keyring     string
-	CreateMount bool
+	MountOpts      string
+	RemotePath     string
+	Subfolder      string
+	Servers        []string
+	ClusterName    string
+	ConfigPath     string
+	Keyring        string
+	CreateMount    bool
+	SnapshotMode   string
+	SnapshotRO     bool
+	CephFS         string
+	SubvolumeGroup string
+	SubvolumeName  string
+	SnapshotName   string
+	CloneName      string
 
 	Connections int
 }
 
 type Driver struct {
-	ConfigPath  string
-	ClientName  string
-	ClusterName string
-	DebugMode   bool
-	MountPath   string
-	Servers     []string
-	secretCache map[string]string
-	mnt         Mounter
-	dir         DirectoryMaker
+	ConfigPath         string
+	ClientName         string
+	ClusterName        string
+	SnapshotClientName string
+	SnapshotKeyring    string
+	DebugMode          bool
+	MountPath          string
+	Servers            []string
+	secretCache        map[string]string
+	mnt                Mounter
+	dir                DirectoryMaker
+	ceph               CephCLI
 	*bolt.DB
 	sync.RWMutex
 }
@@ -90,6 +100,7 @@ func (d Driver) Create(req *plugin.CreateRequest) error {
 		RemotePath:  req.Name,
 	}
 
+	snapshotROSet := false
 	for key, val := range req.Options {
 		switch key {
 		case "client_name":
@@ -123,6 +134,51 @@ func (d Driver) Create(req *plugin.CreateRequest) error {
 			v.CreateMount = cmnt
 		case "servers":
 			v.Servers = strings.Split(val, ",")
+		case "snapshot_mode":
+			mode := strings.ToLower(strings.TrimSpace(val))
+			switch mode {
+			case snapshotModeNone, snapshotModeSnap, snapshotModeClone:
+				v.SnapshotMode = mode
+			default:
+				return fmt.Errorf("invalid snapshot_mode %q: must be 'snap', 'clone', or empty", val)
+			}
+		case "snapshot_ro":
+			ro, err := strconv.ParseBool(val)
+			if err != nil {
+				return fmt.Errorf("invalid snapshot_ro boolean %q: %s", val, err)
+			}
+			v.SnapshotRO = ro
+			snapshotROSet = true
+		case "ceph_fs":
+			v.CephFS = strings.TrimSpace(val)
+		case "subvolume_group":
+			v.SubvolumeGroup = strings.TrimSpace(val)
+		case "subvolume_name":
+			v.SubvolumeName = strings.TrimSpace(val)
+		}
+	}
+
+	if v.SnapshotMode != snapshotModeNone {
+		if !snapshotROSet || v.SnapshotMode == snapshotModeSnap {
+			v.SnapshotRO = true
+		}
+
+		parsedGroup, parsedSubvol := parseSubvolumeFromPath(v.RemotePath)
+		if v.SubvolumeGroup == "" {
+			v.SubvolumeGroup = parsedGroup
+		}
+		if v.SubvolumeName == "" {
+			v.SubvolumeName = parsedSubvol
+		}
+		if v.CephFS == "" {
+			v.CephFS = extractMDSNamespace(v.MountOpts)
+		}
+
+		if v.CephFS == "" {
+			return fmt.Errorf("ceph_fs (or mds_namespace in mount_opts) is required when snapshot_mode is enabled")
+		}
+		if v.SubvolumeName == "" {
+			return fmt.Errorf("subvolume_name (or a /volumes/<group>/<subvol>/... remote_path) is required when snapshot_mode is enabled")
 		}
 	}
 
@@ -223,6 +279,12 @@ func (d Driver) Remove(req *plugin.RemoveRequest) error {
 		}
 		if mounted {
 			return fmt.Errorf("volume is still mounted")
+		}
+	}
+
+	if vol.CloneName != "" || vol.SnapshotName != "" {
+		if err := d.cleanupSnapshotAndClone(vol); err != nil && d.DebugMode {
+			log.Printf("Warning: could not clean up snapshot/clone during remove for %s: %s\n", req.Name, err)
 		}
 	}
 
@@ -382,6 +444,53 @@ func sanitizeSubfolder(val string) (string, error) {
 	return cleaned, nil
 }
 
+func (d Driver) snapshotAuth(v Volume) (string, string) {
+	client := d.SnapshotClientName
+	keyring := d.SnapshotKeyring
+	if client == "" {
+		client = v.ClientName
+		if keyring == "" {
+			keyring = v.Keyring
+		}
+	} else if keyring == "" {
+		cfgPath := v.ConfigPath
+		if cfgPath == "" {
+			cfgPath = d.ConfigPath
+		}
+		cluster := v.ClusterName
+		if cluster == "" {
+			cluster = d.ClusterName
+		}
+		keyring = fmt.Sprintf("%s/%s.client.%s.keyring", strings.TrimRight(cfgPath, "/"), cluster, client)
+	}
+	return client, keyring
+}
+
+func hasMountOpt(opts, target string) bool {
+	for _, o := range strings.Split(opts, ",") {
+		if strings.TrimSpace(o) == target {
+			return true
+		}
+	}
+	return false
+}
+
+func sanitizeSnapID(mnt string) string {
+	var b strings.Builder
+	for _, r := range mnt {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			b.WriteRune(r)
+			if b.Len() >= 12 {
+				break
+			}
+		}
+	}
+	if b.Len() == 0 {
+		return "vol"
+	}
+	return b.String()
+}
+
 func (d Driver) mountVolume(v *Volume, mnt string) error {
 	var mountPoint string
 	var err error
@@ -389,6 +498,10 @@ func (d Driver) mountVolume(v *Volume, mnt string) error {
 	if v.Connections > 0 {
 		v.Connections++
 		return nil
+	}
+
+	if v.SnapshotMode != snapshotModeNone {
+		return d.mountSnapshotVolume(v, mnt)
 	}
 
 	effectiveRemotePath := v.RemotePath
@@ -451,10 +564,10 @@ func (d Driver) mountVolume(v *Volume, mnt string) error {
 				}
 			}
 			if err = d.mnt.Unmount(mountPoint); err != nil {
-				return fmt.Errorf("failed unmounting volume: %s", err)
+				return fmt.Errorf("failed unmounting temporary volume: %s", err)
 			}
 		} else {
-			desiredMount := path.Join(mountPoint, effectiveRemotePath)
+			desiredMount := path.Join(mountPoint, v.RemotePath)
 			if !d.dir.IsDir(desiredMount) {
 				if err := d.dir.MakeDir(desiredMount, 0755); err != nil {
 					return fmt.Errorf("unable to make remote mount: %s", err)
@@ -478,6 +591,142 @@ func (d Driver) mountVolume(v *Volume, mnt string) error {
 	return nil
 }
 
+func (d Driver) mountSnapshotVolume(v *Volume, mnt string) error {
+	if d.ceph == nil {
+		return fmt.Errorf("ceph CLI is not configured")
+	}
+
+	secret, err := d.secret(*v)
+	if err != nil {
+		return fmt.Errorf("error loading secret: %s", err)
+	}
+
+	opts := "name=" + v.ClientName + ",secret=" + secret
+	if v.MountOpts != "" {
+		opts = opts + "," + v.MountOpts
+	}
+	if (v.SnapshotRO || v.SnapshotMode == snapshotModeSnap) && !hasMountOpt(opts, "ro") {
+		opts = opts + ",ro"
+	}
+
+	snapClient, snapKeyring := d.snapshotAuth(*v)
+	ts := strconv.FormatInt(time.Now().UnixNano(), 10)
+	idPrefix := sanitizeSnapID(mnt)
+	snapName := fmt.Sprintf("docker-snap-%s-%s", idPrefix, ts)
+
+	if err := d.ceph.CreateSnapshot(v.ClusterName, snapClient, snapKeyring, v.CephFS, v.SubvolumeName, v.SubvolumeGroup, snapName); err != nil {
+		return fmt.Errorf("error creating snapshot %s: %s", snapName, err)
+	}
+
+	var targetCephPath string
+	var cloneName string
+
+	if v.SnapshotMode == snapshotModeSnap {
+		targetCephPath = path.Join("/", v.RemotePath, ".snap", snapName)
+		if v.Subfolder != "" {
+			targetCephPath = path.Join(targetCephPath, v.Subfolder)
+		}
+	} else {
+		cloneName = fmt.Sprintf("docker-clone-%s-%s", idPrefix, ts)
+		if err := d.ceph.CloneSnapshot(v.ClusterName, snapClient, snapKeyring, v.CephFS, v.SubvolumeName, v.SubvolumeGroup, snapName, cloneName, v.SubvolumeGroup); err != nil {
+			_ = d.ceph.DeleteSnapshot(v.ClusterName, snapClient, snapKeyring, v.CephFS, v.SubvolumeName, v.SubvolumeGroup, snapName)
+			return fmt.Errorf("error cloning snapshot %s: %s", snapName, err)
+		}
+
+		if err := d.ceph.WaitCloneComplete(v.ClusterName, snapClient, snapKeyring, v.CephFS, cloneName, v.SubvolumeGroup, defaultCloneTimeout); err != nil {
+			_ = d.ceph.DeleteSubvolume(v.ClusterName, snapClient, snapKeyring, v.CephFS, cloneName, v.SubvolumeGroup)
+			_ = d.ceph.DeleteSnapshot(v.ClusterName, snapClient, snapKeyring, v.CephFS, v.SubvolumeName, v.SubvolumeGroup, snapName)
+			return fmt.Errorf("error waiting for clone %s: %s", cloneName, err)
+		}
+
+		clonePath, err := d.ceph.GetSubvolumePath(v.ClusterName, snapClient, snapKeyring, v.CephFS, cloneName, v.SubvolumeGroup)
+		if err != nil {
+			_ = d.ceph.DeleteSubvolume(v.ClusterName, snapClient, snapKeyring, v.CephFS, cloneName, v.SubvolumeGroup)
+			_ = d.ceph.DeleteSnapshot(v.ClusterName, snapClient, snapKeyring, v.CephFS, v.SubvolumeName, v.SubvolumeGroup, snapName)
+			return fmt.Errorf("error getting clone path for %s: %s", cloneName, err)
+		}
+
+		targetCephPath = clonePath
+		if v.Subfolder != "" {
+			targetCephPath = path.Join("/", clonePath, v.Subfolder)
+			if !v.SnapshotRO {
+				tmpDir, err := d.dir.MakeTempDir()
+				if err != nil {
+					_ = d.ceph.DeleteSubvolume(v.ClusterName, snapClient, snapKeyring, v.CephFS, cloneName, v.SubvolumeGroup)
+					_ = d.ceph.DeleteSnapshot(v.ClusterName, snapClient, snapKeyring, v.CephFS, v.SubvolumeName, v.SubvolumeGroup, snapName)
+					return fmt.Errorf("error creating temporary mountpoint: %s", err)
+				}
+				defer os.RemoveAll(tmpDir)
+
+				baseConnStr := CephConnStr(v.Servers, clonePath)
+				if err := d.mnt.Mount(baseConnStr, tmpDir, "ceph", opts); err != nil {
+					_ = d.ceph.DeleteSubvolume(v.ClusterName, snapClient, snapKeyring, v.CephFS, cloneName, v.SubvolumeGroup)
+					_ = d.ceph.DeleteSnapshot(v.ClusterName, snapClient, snapKeyring, v.CephFS, v.SubvolumeName, v.SubvolumeGroup, snapName)
+					return fmt.Errorf("error mounting clone %s to target %s: %s", baseConnStr, tmpDir, err)
+				}
+				desiredSubdir := path.Join(tmpDir, v.Subfolder)
+				if !d.dir.IsDir(desiredSubdir) {
+					if err := d.dir.MakeDir(desiredSubdir, 0755); err != nil {
+						_ = d.mnt.Unmount(tmpDir)
+						_ = d.ceph.DeleteSubvolume(v.ClusterName, snapClient, snapKeyring, v.CephFS, cloneName, v.SubvolumeGroup)
+						_ = d.ceph.DeleteSnapshot(v.ClusterName, snapClient, snapKeyring, v.CephFS, v.SubvolumeName, v.SubvolumeGroup, snapName)
+						return fmt.Errorf("unable to make subfolder in clone: %s", err)
+					}
+				}
+				if err := d.mnt.Unmount(tmpDir); err != nil {
+					_ = d.ceph.DeleteSubvolume(v.ClusterName, snapClient, snapKeyring, v.CephFS, cloneName, v.SubvolumeGroup)
+					_ = d.ceph.DeleteSnapshot(v.ClusterName, snapClient, snapKeyring, v.CephFS, v.SubvolumeName, v.SubvolumeGroup, snapName)
+					return fmt.Errorf("failed unmounting temporary clone mount: %s", err)
+				}
+			}
+		}
+	}
+
+	mountPoint := path.Join(d.MountPath, mnt)
+	if err := d.dir.MakeDir(mountPoint, 0755); err != nil {
+		if cloneName != "" {
+			_ = d.ceph.DeleteSubvolume(v.ClusterName, snapClient, snapKeyring, v.CephFS, cloneName, v.SubvolumeGroup)
+		}
+		_ = d.ceph.DeleteSnapshot(v.ClusterName, snapClient, snapKeyring, v.CephFS, v.SubvolumeName, v.SubvolumeGroup, snapName)
+		return fmt.Errorf("error creating mountpoint %s: %s", mountPoint, err)
+	}
+
+	connStr := CephConnStr(v.Servers, targetCephPath)
+	if err := d.mnt.Mount(connStr, mountPoint, "ceph", opts); err != nil {
+		if cloneName != "" {
+			_ = d.ceph.DeleteSubvolume(v.ClusterName, snapClient, snapKeyring, v.CephFS, cloneName, v.SubvolumeGroup)
+		}
+		_ = d.ceph.DeleteSnapshot(v.ClusterName, snapClient, snapKeyring, v.CephFS, v.SubvolumeName, v.SubvolumeGroup, snapName)
+		return fmt.Errorf("error mounting source %s to target %s: %s", connStr, mountPoint, err)
+	}
+
+	v.SnapshotName = snapName
+	v.CloneName = cloneName
+	v.Connections++
+	v.MountPoint = mountPoint
+	return nil
+}
+
+func (d Driver) cleanupSnapshotAndClone(v *Volume) error {
+	if d.ceph == nil {
+		return nil
+	}
+	snapClient, snapKeyring := d.snapshotAuth(*v)
+	if v.CloneName != "" {
+		if err := d.ceph.DeleteSubvolume(v.ClusterName, snapClient, snapKeyring, v.CephFS, v.CloneName, v.SubvolumeGroup); err != nil {
+			return fmt.Errorf("failed deleting clone %s: %s", v.CloneName, err)
+		}
+		v.CloneName = ""
+	}
+	if v.SnapshotName != "" {
+		if err := d.ceph.DeleteSnapshot(v.ClusterName, snapClient, snapKeyring, v.CephFS, v.SubvolumeName, v.SubvolumeGroup, v.SnapshotName); err != nil {
+			return fmt.Errorf("failed deleting snapshot %s: %s", v.SnapshotName, err)
+		}
+		v.SnapshotName = ""
+	}
+	return nil
+}
+
 func (d Driver) unmountVolume(v *Volume) error {
 	if v.MountPoint == "" {
 		return fmt.Errorf("volume is not mounted")
@@ -493,6 +742,12 @@ func (d Driver) unmountVolume(v *Volume) error {
 		if mounted {
 			if err := d.mnt.Unmount(v.MountPoint); err != nil {
 				return fmt.Errorf("failed unmounting volume: %s", err)
+			}
+		}
+
+		if v.CloneName != "" || v.SnapshotName != "" {
+			if err := d.cleanupSnapshotAndClone(v); err != nil {
+				return err
 			}
 		}
 
@@ -533,6 +788,11 @@ func (d Driver) reconcileMounts() error {
 			if !mounted {
 				if d.DebugMode {
 					log.Printf("Clearing stale mount state for volume %s (was %s, connections=%d)\n", string(k), vol.MountPoint, vol.Connections)
+				}
+				if vol.CloneName != "" || vol.SnapshotName != "" {
+					if err := d.cleanupSnapshotAndClone(vol); err != nil {
+						log.Printf("Warning: could not clean up stale snapshot/clone for %s: %s", string(k), err)
+					}
 				}
 				vol.MountPoint = ""
 				vol.Connections = 0
@@ -605,15 +865,18 @@ func NewDriver(db *bolt.DB) Driver {
 	servers := strings.Split(srv, ",")
 
 	driver := Driver{
-		ConfigPath:  defaultConfigPath,
-		ClientName:  EnvOrDefault("CLIENT_NAME", defaultClientName),
-		ClusterName: EnvOrDefault("CLUSTER_NAME", defaultClusterName),
-		DebugMode:   EnvOrDefaultBool("DEBUG_MODE", false),
-		MountPath:   EnvOrDefault("VOLUME_MOUNT_ROOT", plugin.DefaultDockerRootDirectory),
-		Servers:     servers,
-		mnt:         fsMounter{},
-		dir:         osDirectoryMaker{},
-		DB:          db,
+		ConfigPath:         defaultConfigPath,
+		ClientName:         EnvOrDefault("CLIENT_NAME", defaultClientName),
+		ClusterName:        EnvOrDefault("CLUSTER_NAME", defaultClusterName),
+		SnapshotClientName: EnvOrDefault("SNAPSHOT_CLIENT_NAME", ""),
+		SnapshotKeyring:    EnvOrDefault("SNAPSHOT_KEYRING", ""),
+		DebugMode:          EnvOrDefaultBool("DEBUG_MODE", false),
+		MountPath:          EnvOrDefault("VOLUME_MOUNT_ROOT", plugin.DefaultDockerRootDirectory),
+		Servers:            servers,
+		mnt:                fsMounter{},
+		dir:                osDirectoryMaker{},
+		ceph:               execCephCLI{},
+		DB:                 db,
 	}
 
 	if err := driver.reconcileMounts(); err != nil {
