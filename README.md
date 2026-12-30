@@ -3,7 +3,7 @@ Brindster was inspired by other similar plugins, and built a docker volume plugi
 the secrets to be passed to the driver, but instead one that could read from keyring
 files instead.
 
-Forked from [Brindster/docker-plugin-cephfs](https://github.com/Brindster/docker-plugin-cephfs)/[hub.docker.com](https://hub.docker.com/r/brindster/docker-plugin-cephfs) specifically to address better security of cephfs clients by removing the need to provide a cephfs client at minimum read access to / of the cephfs filesystem. Now available as [Github source](https://github.com/dwarfsoft-com/docker-plugin-cephfs)/[Docker Hub Plugin](https://hub.docker.com/r/dwarfsoft/docker-plugin-cephfs)/[GHCR.io Plugin](https://ghcr.io/dwarfsoft-com/docker-plugin-cephfs)
+Forked from `Brindster/docker-plugin-cephfs` specifically to address better security of cephfs clients by removing the need to provide a cephfs client at minimum read access to `/` of the cephfs filesystem. Now available as `dwarfsoft-com/docker-plugin-cephfs` (GitHub / Docker Hub / GHCR.io).
 
 ## Requirements
 Since this plugin reads from your keyring files, it requires the folder `/etc/ceph` to
@@ -74,11 +74,13 @@ CLIENT_NAME=admin \
 SERVERS=ceph1,ceph2,ceph3
 ```
 ### Common Installation Settings
-There are three settings that can be modified on the plugin during installation. These
-settings act as default values, all of them are overridable when creating volumes.
+There are several settings that can be modified on the plugin during installation (or updated later via `docker plugin set`). These settings act as default values, and volume-level options can override them when creating volumes.
 * *CLUSTER_NAME* is the default name of the cluster. Defaults to _ceph_.
 * *CLIENT_NAME* is the default name of the client. Defaults to _admin_.
 * *SERVERS* is a comma-delimited list of ceph monitors to connect to. Defaults to _localhost_.
+* *SNAPSHOT_CLIENT_NAME* is an optional dedicated Ceph client name used by the plugin for snapshot and clone management commands (`ceph fs subvolume snapshot ...`), allowing container mounts to remain least-privileged. Defaults to the volume's `client_name`.
+* *SNAPSHOT_KEYRING* is an optional path to the keyring file for `SNAPSHOT_CLIENT_NAME`. Defaults to `/etc/ceph/%cluster_name%.client.%SNAPSHOT_CLIENT_NAME%.keyring` (or the volume's `keyring` if `SNAPSHOT_CLIENT_NAME` is not set).
+* *CLONE_TIMEOUT* is the default timeout waiting for a CephFS snapshot clone to complete when using `snapshot_mode: clone` (e.g. `60s`, `5m`, or integer seconds like `120`). Defaults to _60s_.
 
 Also, debug mode can be enabled on the plugin to output verbose logs during plugin operation.
 Debug mode is enabled using the `DEBUG_MODE=1` value.
@@ -106,15 +108,25 @@ volumes:
 ```
 
 ## Driver options
-The following options are available:
-* *client_name*:  The client name to connect using. Defaults to the value set on the plugin.
-* *cluster_name*: The cluster name to connect to. Defaults to the value set on the plugin.
-* *keyring*:      The path to the keyring file. Defaults to '/etc/ceph/%cluster_name%.client.%client_name%.keyring'.
-* *mount_opts*:   Comma separated list of additional mount options
-* *remote_path*:  The path on the remote server to mount to. Defaults to the volume name. 
-* *servers*:      Comma separated list of servers to connect to. Defaults to the value set on the plugin.
-* *create_mount*: Boolean value (true/false: defaults to false if not provided) to return operation to Brindsters default mount steps. If true, read access to / is required for the supplied client.
+The following options are available under `driver_opts` (or `-o` with `docker volume create`):
+* *client_name*:     The client name to connect using. Defaults to the value set on the plugin.
+* *cluster_name*:    The cluster name to connect to. Defaults to the value set on the plugin.
+* *keyring*:         The path to the keyring file. Defaults to `/etc/ceph/%cluster_name%.client.%client_name%.keyring`.
+* *mount_opts*:      Comma separated list of additional mount options.
+* *remote_path*:     The path on the remote server to mount to. Defaults to the volume name.
+* *subfolder*:       Optional relative subfolder path under `remote_path` to mount (e.g. `app/data` or `"{{.Node.Hostname}}"` in Docker Swarm). Automatically created if it does not already exist; leave blank or omit to disable. Path traversal (`..`) is rejected.
+* *servers*:         Comma separated list of servers to connect to. Defaults to the value set on the plugin.
+* *create_mount*:    Boolean value (`true`/`false`: defaults to `false` if not provided) to return operation to Brindsters default mount steps. If `true`, read access to `/` is required for the supplied client.
+* *snapshot_mode*:   Optional per-container snapshot mode (`snap`, `clone`, or empty to disable).
+  * `snap`: Creates a point-in-time snapshot on mount, mounts `<remote_path>/.snap/<snap_name>` (plus `subfolder` if set) read-only, and deletes the snapshot on unmount.
+  * `clone`: Creates a snapshot and clones it into a new subvolume on mount, waits for completion, mounts the clone, and deletes both the clone and snapshot on unmount.
+* *snapshot_ro*:     Boolean (`true`/`false`: defaults to `true`). Mounts the cloned subvolume read-only when `true`, or writable when `false`. Only applies to `snapshot_mode: clone` (`snap` mode is always read-only).
+* *ceph_fs*:         Name of the CephFS filesystem used for snapshot/clone management commands. Automatically extracted from `mds_namespace=...` in `mount_opts` if omitted.
+* *subvolume_group*: CephFS subvolume group name for snapshot/clone management commands. Automatically parsed from `remote_path` when formatted as `/volumes/<group>/<subvol>/...` (`_nogroup` is treated as the default/empty group).
+* *subvolume_name*:  CephFS subvolume name for snapshot/clone management commands. Automatically parsed from `remote_path` when formatted as `/volumes/<group>/<subvol>/...`.
+* *clone_timeout*:   Per-volume override for how long to wait for a `clone` operation to complete (e.g. `5m`, `120s`, or `120`). Defaults to the plugin's `CLONE_TIMEOUT` (`60s`).
 
+### Basic Subvolume Example
 ```yaml
 version: '3'
 
@@ -134,4 +146,48 @@ volumes:
             remote_path: /volumes/mygroup/myvolume/789abc39-a84e-91ce-1234-321fa7a12345
             servers: 192.168.1.10,ceph-mon.internal.example.com:16789
             create_mount: true
+```
+
+### Subfolder & Docker Swarm Node Isolation Example
+```yaml
+version: '3.8'
+
+services:
+  agent:
+    image: nginx
+    deploy:
+      mode: global
+    volumes:
+      - node_data:/data
+
+volumes:
+    node_data:
+        driver: cephfs
+        driver_opts:
+            client_name: myclient
+            mount_opts: mds_namespace=ceph_fs
+            remote_path: /volumes/mygroup/myvolume/789abc39-a84e-91ce-1234-321fa7a12345
+            subfolder: "{{.Node.Hostname}}"
+```
+
+### Snapshot / Clone Example
+```yaml
+version: '3.8'
+
+services:
+  app:
+    image: nginx
+    volumes:
+      - app_snapshot:/data
+
+volumes:
+    app_snapshot:
+        driver: cephfs
+        driver_opts:
+            client_name: myclient
+            mount_opts: mds_namespace=ceph_fs
+            remote_path: /volumes/mygroup/myvolume/789abc39-a84e-91ce-1234-321fa7a12345
+            snapshot_mode: clone   # or "snap" for direct read-only .snap mount
+            snapshot_ro: "true"    # set "false" for an isolated writable clone
+            clone_timeout: 5m
 ```

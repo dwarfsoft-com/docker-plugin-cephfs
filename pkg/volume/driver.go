@@ -36,6 +36,7 @@ type Volume struct {
 	SubvolumeName  string
 	SnapshotName   string
 	CloneName      string
+	CloneTimeout   time.Duration
 
 	Connections int
 }
@@ -46,6 +47,7 @@ type Driver struct {
 	ClusterName        string
 	SnapshotClientName string
 	SnapshotKeyring    string
+	CloneTimeout       time.Duration
 	DebugMode          bool
 	MountPath          string
 	Servers            []string
@@ -95,9 +97,10 @@ func (d Driver) Create(req *plugin.CreateRequest) error {
 		ClusterName: d.ClusterName,
 		ConfigPath:  d.ConfigPath,
 		Keyring:     fmt.Sprintf("%s/%s.client.%s.keyring", strings.TrimRight(d.ConfigPath, "/"), d.ClusterName, d.ClientName),
-		CreateMount: false,
-		Connections: 0,
-		RemotePath:  req.Name,
+		CreateMount:  false,
+		CloneTimeout: d.CloneTimeout,
+		Connections:  0,
+		RemotePath:   req.Name,
 	}
 
 	snapshotROSet := false
@@ -155,6 +158,16 @@ func (d Driver) Create(req *plugin.CreateRequest) error {
 			v.SubvolumeGroup = strings.TrimSpace(val)
 		case "subvolume_name":
 			v.SubvolumeName = strings.TrimSpace(val)
+		case "clone_timeout":
+			timeout, err := parseCloneTimeout(val)
+			if err != nil {
+				return err
+			}
+			if timeout > 0 {
+				v.CloneTimeout = timeout
+			} else {
+				v.CloneTimeout = d.CloneTimeout
+			}
 		}
 	}
 
@@ -633,7 +646,14 @@ func (d Driver) mountSnapshotVolume(v *Volume, mnt string) error {
 			return fmt.Errorf("error cloning snapshot %s: %s", snapName, err)
 		}
 
-		if err := d.ceph.WaitCloneComplete(v.ClusterName, snapClient, snapKeyring, v.CephFS, cloneName, v.SubvolumeGroup, defaultCloneTimeout); err != nil {
+		cloneTimeout := v.CloneTimeout
+		if cloneTimeout <= 0 {
+			cloneTimeout = d.CloneTimeout
+		}
+		if cloneTimeout <= 0 {
+			cloneTimeout = defaultCloneTimeout
+		}
+		if err := d.ceph.WaitCloneComplete(v.ClusterName, snapClient, snapKeyring, v.CephFS, cloneName, v.SubvolumeGroup, cloneTimeout); err != nil {
 			_ = d.ceph.DeleteSubvolume(v.ClusterName, snapClient, snapKeyring, v.CephFS, cloneName, v.SubvolumeGroup)
 			_ = d.ceph.DeleteSnapshot(v.ClusterName, snapClient, snapKeyring, v.CephFS, v.SubvolumeName, v.SubvolumeGroup, snapName)
 			return fmt.Errorf("error waiting for clone %s: %s", cloneName, err)
@@ -851,6 +871,29 @@ func (d Driver) secret(v Volume) (string, error) {
 	return secret, nil
 }
 
+func parseCloneTimeout(val string) (time.Duration, error) {
+	trimmed := strings.TrimSpace(val)
+	if trimmed == "" {
+		return 0, nil
+	}
+
+	if secs, err := strconv.Atoi(trimmed); err == nil {
+		if secs <= 0 {
+			return 0, fmt.Errorf("invalid clone_timeout %q: must be greater than 0", val)
+		}
+		return time.Duration(secs) * time.Second, nil
+	}
+
+	d, err := time.ParseDuration(trimmed)
+	if err != nil {
+		return 0, fmt.Errorf("invalid clone_timeout %q: %s", val, err)
+	}
+	if d <= 0 {
+		return 0, fmt.Errorf("invalid clone_timeout %q: must be greater than 0", val)
+	}
+	return d, nil
+}
+
 func NewDriver(db *bolt.DB) Driver {
 	err := db.Update(func(tx *bolt.Tx) error {
 		_, err := tx.CreateBucketIfNotExists(bucket)
@@ -864,12 +907,22 @@ func NewDriver(db *bolt.DB) Driver {
 	srv := EnvOrDefault("SERVERS", "localhost")
 	servers := strings.Split(srv, ",")
 
+	cloneTimeout := defaultCloneTimeout
+	if rawTimeout := EnvOrDefault("CLONE_TIMEOUT", ""); rawTimeout != "" {
+		if parsed, err := parseCloneTimeout(rawTimeout); err != nil {
+			log.Printf("Warning: invalid CLONE_TIMEOUT %q (%s), using default %s", rawTimeout, err, defaultCloneTimeout)
+		} else if parsed > 0 {
+			cloneTimeout = parsed
+		}
+	}
+
 	driver := Driver{
 		ConfigPath:         defaultConfigPath,
 		ClientName:         EnvOrDefault("CLIENT_NAME", defaultClientName),
 		ClusterName:        EnvOrDefault("CLUSTER_NAME", defaultClusterName),
 		SnapshotClientName: EnvOrDefault("SNAPSHOT_CLIENT_NAME", ""),
 		SnapshotKeyring:    EnvOrDefault("SNAPSHOT_KEYRING", ""),
+		CloneTimeout:       cloneTimeout,
 		DebugMode:          EnvOrDefaultBool("DEBUG_MODE", false),
 		MountPath:          EnvOrDefault("VOLUME_MOUNT_ROOT", plugin.DefaultDockerRootDirectory),
 		Servers:            servers,

@@ -264,6 +264,26 @@ func TestDriver_Create(t *testing.T) {
 		{"invalid snapshot_mode", drv, args{&plugin.CreateRequest{Name: "test.15", Options: map[string]string{"snapshot_mode": "bogus"}}}, true, nil},
 		{"snapshot_mode missing ceph_fs", drv, args{&plugin.CreateRequest{Name: "test.16", Options: map[string]string{"snapshot_mode": "snap", "remote_path": "/volumes/g/v/uuid"}}}, true, nil},
 		{"snapshot_mode missing subvolume", drv, args{&plugin.CreateRequest{Name: "test.17", Options: map[string]string{"snapshot_mode": "clone", "ceph_fs": "cephfs"}}}, true, nil},
+		{"with clone_timeout duration", drv, args{&plugin.CreateRequest{Name: "test.18", Options: map[string]string{"clone_timeout": "5m"}}}, false, &Volume{
+			ClientName:   defaultClientName,
+			Servers:      []string{"localhost"},
+			ClusterName:  defaultClusterName,
+			ConfigPath:   defaultConfigPath,
+			RemotePath:   "test.18",
+			CloneTimeout: 5 * time.Minute,
+			Keyring:      "/etc/ceph/ceph.client.admin.keyring",
+		}},
+		{"with clone_timeout integer seconds", drv, args{&plugin.CreateRequest{Name: "test.19", Options: map[string]string{"clone_timeout": "120"}}}, false, &Volume{
+			ClientName:   defaultClientName,
+			Servers:      []string{"localhost"},
+			ClusterName:  defaultClusterName,
+			ConfigPath:   defaultConfigPath,
+			RemotePath:   "test.19",
+			CloneTimeout: 120 * time.Second,
+			Keyring:      "/etc/ceph/ceph.client.admin.keyring",
+		}},
+		{"with invalid clone_timeout", drv, args{&plugin.CreateRequest{Name: "test.20", Options: map[string]string{"clone_timeout": "not-a-duration"}}}, true, nil},
+		{"with non-positive clone_timeout", drv, args{&plugin.CreateRequest{Name: "test.21", Options: map[string]string{"clone_timeout": "-5s"}}}, true, nil},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1387,6 +1407,7 @@ type mockCephCLI struct {
 	GetSubvolumePathResp   string
 	GetSubvolumePathError  error
 	DeleteSubvolumeError   error
+	LastWaitTimeout        time.Duration
 
 	calls []call
 }
@@ -1407,6 +1428,7 @@ func (m *mockCephCLI) CloneSnapshot(cluster, clientName, keyring, fsName, subvol
 }
 
 func (m *mockCephCLI) WaitCloneComplete(cluster, clientName, keyring, fsName, cloneName, targetGroup string, timeout time.Duration) error {
+	m.LastWaitTimeout = timeout
 	m.calls = append(m.calls, call{"WaitCloneComplete", []interface{}{cluster, clientName, keyring, fsName, cloneName, targetGroup}})
 	return m.WaitCloneCompleteError
 }
@@ -1634,5 +1656,98 @@ func TestDriver_unmountVolume_snapshotAndCloneCleanup(t *testing.T) {
 	}
 	if vol.SnapshotName != "" || vol.CloneName != "" || vol.MountPoint != "" || vol.Connections != 0 {
 		t.Errorf("expected volume snapshot/clone/mount state to be cleared, got %+v", vol)
+	}
+}
+
+func Test_parseCloneTimeout(t *testing.T) {
+	tests := []struct {
+		name    string
+		input   string
+		want    time.Duration
+		wantErr bool
+	}{
+		{"empty", "", 0, false},
+		{"whitespace", "   ", 0, false},
+		{"duration seconds", "90s", 90 * time.Second, false},
+		{"duration minutes", "5m", 5 * time.Minute, false},
+		{"integer seconds", "120", 120 * time.Second, false},
+		{"zero", "0", 0, true},
+		{"negative", "-10s", 0, true},
+		{"invalid", "abc", 0, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := parseCloneTimeout(tt.input)
+			if (err != nil) != tt.wantErr {
+				t.Errorf("parseCloneTimeout(%q) error = %v, wantErr %v", tt.input, err, tt.wantErr)
+				return
+			}
+			if got != tt.want {
+				t.Errorf("parseCloneTimeout(%q) = %v, want %v", tt.input, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestNewDriver_CloneTimeoutEnv(t *testing.T) {
+	db := genMockDb()
+	defer must(db.Close)
+	defer os.Clearenv()
+
+	if err := os.Setenv("CLONE_TIMEOUT", "3m"); err != nil {
+		t.Fatalf("unable to set CLONE_TIMEOUT: %v", err)
+	}
+	got := NewDriver(db)
+	if got.CloneTimeout != 3*time.Minute {
+		t.Errorf("NewDriver().CloneTimeout = %v, want %v", got.CloneTimeout, 3*time.Minute)
+	}
+
+	if err := os.Setenv("CLONE_TIMEOUT", "invalid"); err != nil {
+		t.Fatalf("unable to set CLONE_TIMEOUT: %v", err)
+	}
+	gotFallback := NewDriver(db)
+	if gotFallback.CloneTimeout != defaultCloneTimeout {
+		t.Errorf("NewDriver().CloneTimeout fallback = %v, want %v", gotFallback.CloneTimeout, defaultCloneTimeout)
+	}
+}
+
+func TestDriver_mountVolume_snapshotModeClone_customTimeout(t *testing.T) {
+	mnt := mockMounter{}
+	dir := mockDirectoryMaker{}
+	ceph := mockCephCLI{
+		GetSubvolumePathResp: "/volumes/mygroup/docker-clone-CONT12345678/clone-uuid",
+	}
+	drv := Driver{
+		ClusterName:  "ceph",
+		CloneTimeout: 2 * time.Minute,
+		MountPath:    plugin.DefaultDockerRootDirectory,
+		DB:           &bolt.DB{},
+		mnt:          &mnt,
+		dir:          &dir,
+		ceph:         &ceph,
+	}
+
+	keyring, cleanup := prepareKeyring("[client.admin]\nkey = ABC123")
+	defer must(cleanup)
+
+	vol := &Volume{
+		ClientName:     "admin",
+		ClusterName:    "ceph",
+		Keyring:        keyring,
+		Servers:        []string{"localhost"},
+		RemotePath:     "/volumes/mygroup/myvol/uuid",
+		SnapshotMode:   "clone",
+		SnapshotRO:     true,
+		CephFS:         "ceph_fs",
+		SubvolumeGroup: "mygroup",
+		SubvolumeName:  "myvol",
+		CloneTimeout:   5 * time.Minute,
+	}
+
+	if err := drv.mountVolume(vol, "CONT12345678"); err != nil {
+		t.Fatalf("mountVolume() error = %v", err)
+	}
+	if ceph.LastWaitTimeout != 5*time.Minute {
+		t.Errorf("WaitCloneComplete timeout = %v, want %v", ceph.LastWaitTimeout, 5*time.Minute)
 	}
 }

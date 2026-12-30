@@ -1,54 +1,80 @@
 {
 	"description": "Volume plugin for mounting CephFS filesystems",
 	"documentation": "https://docs.docker.com/engine/extend/plugins/",
-	"entrypoint": ["docker-plugin-cephfs"],
+	"entrypoint": [
+		"docker-plugin-cephfs"
+	],
 	"propagatedMount": "/var/lib/docker-volumes",
 	"network": {
 		"type": "host"
 	},
-	"interface" : {
-		"types": ["docker.volumedriver/1.0"],
+	"interface": {
+		"types": [
+			"docker.volumedriver/1.0"
+		],
 		"socket": "cephfs.sock"
 	},
 	"linux": {
-		"capabilities": ["CAP_SYS_ADMIN"]
+		"capabilities": [
+			"CAP_SYS_ADMIN"
+		]
 	},
 	"env": [
 		{
 			"Name": "CLIENT_NAME",
 			"Description": "Default client name to connect to the ceph cluster with when none specified",
-			"Settable": ["value"],
+			"Settable": [
+				"value"
+			],
 			"Value": "admin"
 		},
 		{
 			"Name": "CLUSTER_NAME",
 			"Description": "Default cluster name to connect to",
-			"Settable": ["value"],
+			"Settable": [
+				"value"
+			],
 			"Value": "ceph"
 		},
 		{
 			"Name": "SERVERS",
 			"Description": "Comma-delimited list of ceph monitors to connect to",
-			"Settable": ["value"],
+			"Settable": [
+				"value"
+			],
 			"Value": "localhost"
 		},
 		{
 			"Name": "DEBUG_MODE",
 			"Description": "Enable verbose logging of operations",
-			"Settable": ["value"],
+			"Settable": [
+				"value"
+			],
 			"Value": "0"
 		},
 		{
 			"Name": "SNAPSHOT_CLIENT_NAME",
 			"Description": "Optional dedicated Ceph client name for snapshot and clone management operations",
-			"Settable": ["value"],
+			"Settable": [
+				"value"
+			],
 			"Value": ""
 		},
 		{
 			"Name": "SNAPSHOT_KEYRING",
 			"Description": "Optional path to keyring file for snapshot and clone management operations",
-			"Settable": ["value"],
+			"Settable": [
+				"value"
+			],
 			"Value": ""
+		},
+		{
+			"Name": "CLONE_TIMEOUT",
+			"Description": "Default timeout waiting for a CephFS snapshot clone to complete (e.g. 60s, 5m)",
+			"Settable": [
+				"value"
+			],
+			"Value": "60s"
 		}
 	],
 	"mounts": [
@@ -58,13 +84,17 @@
 			"source": "/etc/ceph",
 			"destination": "/etc/ceph",
 			"type": "bind",
-			"options": ["rbind"]
+			"options": [
+				"rbind"
+			]
 		},
 		{
 			"source": "/lib/modules",
 			"destination": "/lib/modules",
 			"type": "bind",
-			"options": ["rbind"]
+			"options": [
+				"rbind"
+			]
 		}
 	]
 }
